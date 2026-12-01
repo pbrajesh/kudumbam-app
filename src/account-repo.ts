@@ -10,7 +10,7 @@ import { HttpError } from './tree-repo.ts';
  *   make someone else an owner or delete the tree, so nobody else loses a tree they rely on.
  * - Their email is removed from "last changed by" on people and families; their user ID from "created by" and
  *   "invited by".
- * The sign-in account itself lives at Supabase; removing it needs the site operator (see the privacy page).
+ * - Their sign-in record (Google account ID, email, name) and every session are deleted, which signs them out.
  */
 export async function deleteAccountData(tx: Tx, user: AuthUser): Promise<{ deletedTrees: number; leftTrees: number }> {
   const rows = (await tx.query(
@@ -41,5 +41,6 @@ export async function deleteAccountData(tx: Tx, user: AuthUser): Promise<{ delet
   await tx.query('update families set updated_by = null where updated_by = $1', [user.email]);
   await tx.query('update trees set created_by = null where created_by = $1', [user.id]);
   await tx.query('update tree_members set invited_by = null where invited_by = $1', [user.id]);
+  await tx.query('delete from users where id = $1', [user.id]);
   return { deletedTrees: toDelete.length, leftTrees: left.rowCount ?? 0 };
 }

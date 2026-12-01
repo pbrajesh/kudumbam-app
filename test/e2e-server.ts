@@ -1,15 +1,19 @@
-// Test-only: runs the real API on :3000 against an in-memory PostgreSQL, trusting a locally generated
-// signing key instead of Supabase's. Prints browser sessions for a test editor and viewer, so the Angular app
-// can be exercised end to end without a Supabase project. Never use this for real data.
+// Test-only: runs the real API on :3000 against an in-memory PostgreSQL, with an extra sign-in shortcut instead of
+// Google, so the Angular app can be exercised end to end without a Google OAuth client. Never use this for real data.
+//
+// Start the web app (`npm start` in kudumbam-web, which proxies /api here), then open one of
+//   http://localhost:4200/api/e2e/sign-in/editor   (or viewer, stranger)
+// to be signed in as that test user. "Continue with Google" on the sign-in screen will not work here.
+import express from 'express';
 import { PGlite } from '@electric-sql/pglite';
 import { PGLiteSocketServer } from '@electric-sql/pglite-socket';
-import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { createApp } from '../src/app.ts';
-import { supabaseVerifier } from '../src/auth.ts';
+import { createSession, findOrCreateUser, setSessionCookie } from '../src/auth.ts';
 import { createPool, migrate, withTx } from '../src/db.ts';
+import { cookieOptions } from '../src/google.ts';
 import { createTree } from '../src/tree-repo.ts';
 
-const SUPABASE_URL = process.env.E2E_SUPABASE_URL ?? 'https://e2etest.supabase.co';
+const SITE = 'http://localhost:4200';
 const dbPort = 55432;
 
 const pglite = await PGlite.create();
@@ -17,30 +21,30 @@ const socket = new PGLiteSocketServer({ db: pglite, port: dbPort, host: '127.0.0
 await socket.start();
 const db = createPool(`postgres://postgres:postgres@127.0.0.1:${dbPort}/postgres`, 1);
 await migrate(db);
-const treeId = await withTx(db, tx => createTree(tx, 'Test family', { email: 'editor@example.com' }));
-await db.query(`insert into tree_members (tree_id, email, role) values ($1, 'viewer@example.com', 'viewer')`, [treeId]);
+await withTx(db, async tx => {
+  const editor = await findOrCreateUser(tx, { sub: 'e2e-editor', email: 'editor@example.com', name: 'Test Editor' });
+  const treeId = await createTree(tx, 'Test family', { email: editor.email, userId: editor.id });
+  await tx.query(`insert into tree_members (tree_id, email, role) values ($1, 'viewer@example.com', 'viewer')`, [treeId]);
+});
 
-const { publicKey, privateKey } = await generateKeyPair('ES256');
-const jwk = { ...(await exportJWK(publicKey)), kid: 'e2e', alg: 'ES256' };
-const app = createApp({ db, verify: supabaseVerifier(SUPABASE_URL, createLocalJWKSet({ keys: [jwk] })) });
-app.listen(3000, () => console.log('E2E API on http://localhost:3000'));
+const USERS: Record<string, string> = {
+  editor: 'editor@example.com', viewer: 'viewer@example.com', stranger: 'stranger@example.com',
+};
 
-async function session(id: string, email: string) {
-  const exp = Math.floor(Date.now() / 1000) + 12 * 3600;
-  const access_token = await new SignJWT({ email, role: 'authenticated' })
-    .setProtectedHeader({ alg: 'ES256', kid: 'e2e' })
-    .setSubject(id).setIssuer(`${SUPABASE_URL}/auth/v1`).setAudience('authenticated')
-    .setIssuedAt().setExpirationTime(exp).sign(privateKey);
-  return {
-    access_token, refresh_token: 'e2e-not-used', token_type: 'bearer', expires_in: 12 * 3600, expires_at: exp,
-    user: { id, aud: 'authenticated', role: 'authenticated', email, app_metadata: {}, user_metadata: {}, created_at: new Date().toISOString() },
-  };
-}
-
-const storageKey = `sb-${new URL(SUPABASE_URL).hostname.split('.')[0]}-auth-token`;
-console.log(JSON.stringify({
-  storageKey,
-  editor: await session('11111111-1111-4111-8111-111111111111', 'editor@example.com'),
-  viewer: await session('22222222-2222-4222-8222-222222222222', 'viewer@example.com'),
-  stranger: await session('33333333-3333-4333-8333-333333333333', 'stranger@example.com'),
+const outer = express();
+outer.get('/api/e2e/sign-in/:who', async (req, res) => {
+  const email = USERS[req.params.who];
+  if (!email) { res.status(404).send('Unknown test user'); return; }
+  const token = await withTx(db, async tx =>
+    createSession(tx, (await findOrCreateUser(tx, { sub: `e2e-${req.params.who}`, email, name: '' })).id));
+  setSessionCookie(res, token, cookieOptions(SITE));
+  res.redirect(303, `${SITE}/`);
+});
+outer.use(createApp({
+  db,
+  google: { clientId: 'e2e', clientSecret: 'e2e', publicUrl: SITE, authUrl: `${SITE}/api/e2e/no-google` },
 }));
+outer.listen(3000, () => {
+  console.log('E2E API on http://localhost:3000');
+  for (const who of Object.keys(USERS)) console.log(`Sign in as ${who}: ${SITE}/api/e2e/sign-in/${who}`);
+});

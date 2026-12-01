@@ -1,12 +1,14 @@
 // End-to-end API tests: real PostgreSQL (in-memory PGlite over the Postgres protocol), real `pg` driver,
-// and real token checks using a locally generated signing key in place of Supabase's.
+// real sessions, and the real Google sign-in code talking to a fake Google that signs ID tokens with a local key.
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer, type AddressInfo } from 'node:net';
 import { after, before, describe, test } from 'node:test';
 import { PGlite } from '@electric-sql/pglite';
 import { PGLiteSocketServer } from '@electric-sql/pglite-socket';
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT, type CryptoKey } from 'jose';
+import express from 'express';
 import type { TreeData } from '../src/models.ts';
 
 // A made-up family (8 people, 3 families), already parsed from fixtures/sample.ged by the web app's GEDCOM reader.
@@ -15,12 +17,13 @@ import type { TreeData } from '../src/models.ts';
 const SAMPLE: TreeData = JSON.parse(readFileSync(new URL('./fixtures/sample.json', import.meta.url), 'utf8'));
 const sampleTree = (): TreeData => structuredClone(SAMPLE);
 import { createApp, type AppOptions } from '../src/app.ts';
-import { supabaseVerifier, type VerifyToken } from '../src/auth.ts';
+import { createSession } from '../src/auth.ts';
+import type { GoogleConfig } from '../src/google.ts';
 import { createPool, migrate, withTx, type Db } from '../src/db.ts';
 import { applyChanges, createTree, loadTree, treeName } from '../src/tree-repo.ts';
 
-const SUPABASE_URL = 'https://test-project.supabase.co';
-const ISSUER = `${SUPABASE_URL}/auth/v1`;
+const SITE = 'https://family.example.test';
+const CLIENT_ID = 'test-client.apps.googleusercontent.com';
 const EDITOR = { sub: '11111111-1111-4111-8111-111111111111', email: 'editor@example.com' };
 const VIEWER = { sub: '22222222-2222-4222-8222-222222222222', email: 'Viewer@Example.com' };
 const STRANGER = { sub: '33333333-3333-4333-8333-333333333333', email: 'stranger@example.com' };
@@ -40,33 +43,86 @@ let base: string;
 let close: () => void;
 let privateKey: CryptoKey;
 
-async function token(u: { sub: string; email: string }, issuer = ISSUER) {
-  return new SignJWT({ email: u.email, role: 'authenticated' })
-    .setProtectedHeader({ alg: 'ES256', kid: 'test-key' })
-    .setSubject(u.sub).setIssuer(issuer).setAudience('authenticated')
-    .setIssuedAt().setExpirationTime('1h')
-    .sign(privateKey);
+/** Sign a user in directly (as if Google had just vouched for them) and return the session cookie header. */
+async function sessionCookie(u: { sub: string; email: string }) {
+  await db.query(`insert into users (id, google_sub, email) values ($1, $2, $3) on conflict (id) do nothing`,
+    [u.sub, `google-${u.sub}`, u.email.toLowerCase()]);
+  return `kudumbam_session=${await createSession(db, u.sub)}`;
 }
 
 async function call(method: string, path: string,
-  opts: { user?: { sub: string; email: string }; body?: unknown; bearer?: string; base?: string } = {}) {
+  opts: { user?: { sub: string; email: string }; body?: unknown; cookie?: string; origin?: string; base?: string } = {}) {
   const headers: Record<string, string> = { 'content-type': 'application/json' };
-  const bearer = opts.bearer ?? (opts.user ? await token(opts.user) : undefined);
-  if (bearer) headers.authorization = `Bearer ${bearer}`;
+  const cookie = opts.cookie ?? (opts.user ? await sessionCookie(opts.user) : undefined);
+  if (cookie) headers.cookie = cookie;
+  if (opts.origin) headers.origin = opts.origin;
   const res = await fetch((opts.base ?? base) + path,
-    { method, headers, body: opts.body === undefined ? undefined : JSON.stringify(opts.body) });
-  return { status: res.status, body: await res.json() as any, headers: res.headers };
+    { method, headers, body: opts.body === undefined ? undefined : JSON.stringify(opts.body), redirect: 'manual' });
+  const text = await res.text();
+  const json = (res.headers.get('content-type') ?? '').includes('application/json');
+  return { status: res.status, body: (json && text ? JSON.parse(text) : null) as any, headers: res.headers };
 }
 
-let verify: VerifyToken;
+let google: GoogleConfig;
 const extraServers: (() => void)[] = [];
 /** Another API instance on the same database, with its own options (e.g. tiny rate limits). Returns its /api URL. */
 async function startApi(opts: Partial<AppOptions>): Promise<string> {
-  const server = createApp({ db, verify, ...opts }).listen(0);
+  const server = createApp({ db, google, ...opts }).listen(0);
   await new Promise(r => server.once('listening', r));
   extraServers.push(() => server.close());
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}/api`;
 }
+
+/* ---- a fake Google: the token endpoint swaps codes for ID tokens signed with the test key ---- */
+
+interface FakeAccount { sub: string; email: string; email_verified?: boolean; name?: string }
+const fakeCodes = new Map<string, { account: FakeAccount; nonce: string; challenge: string }>();
+
+async function startFakeGoogle(): Promise<string> {
+  const g = express();
+  g.post('/token', express.urlencoded({ extended: false }), async (req, res) => {
+    const { code, client_id, client_secret, redirect_uri, grant_type, code_verifier } = req.body;
+    const issued = fakeCodes.get(code);
+    fakeCodes.delete(code);
+    const challenge = createHash('sha256').update(String(code_verifier)).digest('base64url');
+    if (!issued || client_id !== CLIENT_ID || client_secret !== 'test-secret' || grant_type !== 'authorization_code'
+      || redirect_uri !== `${SITE}/api/auth/google/callback` || challenge !== issued.challenge) {
+      res.status(400).json({ error: 'invalid_grant' });
+      return;
+    }
+    const { sub, email, email_verified = true, name = 'Test Person' } = issued.account;
+    const id_token = await new SignJWT({ email, email_verified, name, nonce: issued.nonce })
+      .setProtectedHeader({ alg: 'RS256', kid: 'test-key' })
+      .setSubject(sub).setIssuer('https://accounts.google.com').setAudience(CLIENT_ID)
+      .setIssuedAt().setExpirationTime('5m').sign(privateKey);
+    res.json({ access_token: 'unused', id_token, token_type: 'Bearer', expires_in: 300 });
+  });
+  const server = g.listen(0);
+  await new Promise(r => server.once('listening', r));
+  extraServers.push(() => server.close());
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}/token`;
+}
+
+/** The whole browser round trip: start, "choose an account" at Google, come back. Returns the callback response. */
+async function googleSignIn(account: FakeAccount, tamper: { state?: string; noFlowCookie?: boolean } = {}) {
+  const start = await call('GET', '/auth/google');
+  assert.equal(start.status, 302);
+  const to = new URL(start.headers.get('location')!);
+  assert.equal(to.searchParams.get('client_id'), CLIENT_ID);
+  assert.equal(to.searchParams.get('redirect_uri'), `${SITE}/api/auth/google/callback`);
+  assert.equal(to.searchParams.get('code_challenge_method'), 'S256');
+  const flowCookie = start.headers.getSetCookie().find(c => c.startsWith('kudumbam_google_flow='))!;
+  assert.match(flowCookie, /HttpOnly/);
+  assert.match(flowCookie, /SameSite=Lax/);
+  assert.match(flowCookie, /Secure/);
+  const code = `code-${Math.random()}`;
+  fakeCodes.set(code, { account, nonce: to.searchParams.get('nonce')!, challenge: to.searchParams.get('code_challenge')! });
+  const state = tamper.state ?? to.searchParams.get('state')!;
+  return call('GET', `/auth/google/callback?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`,
+    { cookie: tamper.noFlowCookie ? undefined : flowCookie.split(';')[0] });
+}
+const sessionFrom = (r: { headers: Headers }) =>
+  r.headers.getSetCookie().find(c => c.startsWith('kudumbam_session=') && !c.includes('Max-Age=0'))?.split(';')[0];
 
 function importBody(d: TreeData) {
   return {
@@ -93,18 +149,21 @@ async function startPostgres(): Promise<{ db: Db; stop: () => Promise<void> }> {
 
 before(async () => {
   ({ db, stop: stopDb } = await startPostgres());
-  assert.deepEqual(await migrate(db), [1, 2, 3]);
+  assert.deepEqual(await migrate(db), [1, 2, 3, 4]);
   assert.deepEqual(await migrate(db), [], 'second run must be a no-op');
   assert.equal((await db.query('select count(*)::int as n from trees')).rows[0].n, 0, 'an empty database gets no tree');
   treeA = await withTx(db, tx => createTree(tx, 'Test family', { email: OWNER.email }));
   await db.query(`insert into tree_members (tree_id, email, role) values ($1, 'editor@example.com', 'editor'),
                   ($1, 'viewer@example.com', 'viewer')`, [treeA]);
 
-  const keys = await generateKeyPair('ES256');
+  const keys = await generateKeyPair('RS256');
   privateKey = keys.privateKey;
-  const jwk = { ...(await exportJWK(keys.publicKey)), kid: 'test-key', alg: 'ES256' };
-  verify = supabaseVerifier(SUPABASE_URL, createLocalJWKSet({ keys: [jwk] }));
-  const app = createApp({ db, verify,
+  const jwk = { ...(await exportJWK(keys.publicKey)), kid: 'test-key', alg: 'RS256' };
+  google = {
+    clientId: CLIENT_ID, clientSecret: 'test-secret', publicUrl: SITE,
+    tokenUrl: await startFakeGoogle(), keys: createLocalJWKSet({ keys: [jwk] }),
+  };
+  const app = createApp({ db, google,
     maxTreesPerUser: 3, maxMembersPerTree: 8, maxPeoplePerTree: 30, rateLimits: { requestsPer5Min: 100_000 } });
   const server = app.listen(0);
   await new Promise(r => server.once('listening', r));
@@ -123,10 +182,20 @@ describe('sign-in and roles', () => {
     assert.equal((await call('GET', '/health')).status, 200);
   });
 
-  test('401 without a token, with a forged issuer, or with garbage', async () => {
+  test('401 without a session, with an unknown session, or with an ended one', async () => {
     assert.equal((await call('GET', A() + '/tree')).status, 401);
-    assert.equal((await call('GET', A() + '/tree', { bearer: await token(EDITOR, 'https://evil.example.com/auth/v1') })).status, 401);
-    assert.equal((await call('GET', A() + '/tree', { bearer: 'not-a-jwt' })).status, 401);
+    assert.equal((await call('GET', A() + '/tree', { cookie: 'kudumbam_session=made-up' })).status, 401);
+    const cookie = await sessionCookie(EDITOR);
+    assert.equal((await call('GET', '/me', { cookie })).status, 200);
+    assert.equal((await call('POST', '/auth/logout', { cookie })).status, 204);
+    assert.equal((await call('GET', '/me', { cookie })).status, 401);
+    assert.deepEqual((await call('GET', '/auth/session', { cookie })).body, { user: null });
+  });
+
+  test('writes from another website are refused', async () => {
+    const r = await call('POST', '/trees', { user: EDITOR, origin: 'https://evil.example.com', body: { name: 'X' } });
+    assert.equal(r.status, 403);
+    assert.equal((await call('GET', '/me', { user: EDITOR, origin: 'https://evil.example.com' })).status, 200);
   });
 
   test('a signed-in user who is not a member gets 404 for the tree, and an empty tree list', async () => {
@@ -136,7 +205,7 @@ describe('sign-in and roles', () => {
     assert.deepEqual((await call('GET', '/me', { user: STRANGER })).body.trees, []);
   });
 
-  test('first sign-in links the Supabase user to the member row (email is case-insensitive)', async () => {
+  test('first sign-in links the user to the member row (email is case-insensitive)', async () => {
     const r = await call('GET', '/me', { user: VIEWER });
     assert.deepEqual(r.body, {
       id: VIEWER.sub, email: 'viewer@example.com',
@@ -151,6 +220,59 @@ describe('sign-in and roles', () => {
     const w = await call('POST', A() + '/changes', { user: VIEWER, body: {} });
     assert.equal(w.status, 403);
     assert.equal((await call('POST', A() + '/import', { user: VIEWER, body: importBody(sampleTree()) })).status, 403);
+  });
+});
+
+describe('Google sign-in', () => {
+  test('a new Google account gets a session cookie and a new user', async () => {
+    const r = await googleSignIn({ sub: 'g-1001', email: 'New.Person@Example.com' });
+    assert.equal(r.status, 303);
+    assert.equal(r.headers.get('location'), `${SITE}/`);
+    const cookie = sessionFrom(r)!;
+    const raw = r.headers.getSetCookie().find(c => c.startsWith('kudumbam_session='))!;
+    assert.match(raw, /HttpOnly/);
+    assert.match(raw, /Path=\/api/);
+    assert.match(raw, /Secure/);
+    const s = await call('GET', '/auth/session', { cookie });
+    assert.equal(s.body.user.email, 'new.person@example.com');
+    const again = sessionFrom(await googleSignIn({ sub: 'g-1001', email: 'new.person@example.com' }))!;
+    assert.equal((await call('GET', '/auth/session', { cookie: again })).body.user.id, s.body.user.id, 'same Google account, same user');
+    const stored = await db.query('select token_hash from sessions');
+    assert.ok(stored.rows.every(row => !cookie.includes(row.token_hash)), 'only hashes are stored');
+  });
+
+  test('someone who signed in before (Supabase) keeps their user ID, trees and role', async () => {
+    const legacyId = '88888888-8888-4888-8888-888888888888';
+    await db.query(`insert into tree_members (tree_id, email, user_id, role) values ($1, 'legacy@example.com', $2, 'editor')`,
+      [treeA, legacyId]);
+    const cookie = sessionFrom(await googleSignIn({ sub: 'g-2002', email: 'legacy@example.com' }))!;
+    const me = await call('GET', '/me', { cookie });
+    assert.equal(me.body.id, legacyId);
+    assert.deepEqual(me.body.trees.map((t: any) => [t.id, t.role]), [[treeA, 'editor']]);
+    await db.query(`delete from tree_members where email = 'legacy@example.com'`);
+  });
+
+  test('a pending invitation is picked up on the first Google sign-in', async () => {
+    await db.query(`insert into tree_members (tree_id, email, role) values ($1, 'invited@example.com', 'viewer')`, [treeA]);
+    const cookie = sessionFrom(await googleSignIn({ sub: 'g-3003', email: 'invited@example.com' }))!;
+    const me = await call('GET', '/me', { cookie });
+    assert.deepEqual(me.body.trees.map((t: any) => t.role), ['viewer']);
+    await db.query(`delete from tree_members where email = 'invited@example.com'`);
+  });
+
+  test('refused: wrong state, missing flow cookie, unverified email, cancelled at Google', async () => {
+    for (const r of [
+      await googleSignIn({ sub: 'g-4004', email: 'x@example.com' }, { state: 'forged' }),
+      await googleSignIn({ sub: 'g-4004', email: 'x@example.com' }, { noFlowCookie: true }),
+      await googleSignIn({ sub: 'g-4004', email: 'x@example.com', email_verified: false }),
+    ]) {
+      assert.equal(r.status, 303);
+      assert.equal(r.headers.get('location'), `${SITE}/?signin=failed`);
+      assert.equal(sessionFrom(r), undefined);
+    }
+    const cancelled = await call('GET', '/auth/google/callback?error=access_denied');
+    assert.equal(cancelled.headers.get('location'), `${SITE}/?signin=cancelled`);
+    assert.equal((await db.query(`select 1 from users where google_sub = 'g-4004'`)).rowCount, 0);
   });
 });
 
@@ -445,7 +567,7 @@ describe('migration from the single-tree database', () => {
         insert into tree_meta (key, value) values ('fileName', 'Old-Family.ged'), ('submitterName', 'Sub'),
           ('surnameRule', 'father-given'), ('homePersonId', 'I2');`);
 
-      assert.deepEqual(await migrate(pg.db), [2, 3]);
+      assert.deepEqual(await migrate(pg.db), [2, 3, 4]);
 
       const trees = (await pg.db.query('select * from trees')).rows;
       assert.equal(trees.length, 1);
