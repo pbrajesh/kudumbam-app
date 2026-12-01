@@ -85,7 +85,7 @@ export const TreePatchSchema = z.object({
 }).strict();
 
 const RoleSchema = z.enum(['viewer', 'editor', 'owner']);
-/** Emails are compared lower-case everywhere (they are claimed at sign-in by the address Supabase verified). */
+/** Emails are compared lower-case everywhere (they are claimed at sign-in by the address Google verified). */
 export const EmailSchema = z.string().trim().toLowerCase().pipe(z.email('That does not look like an email address').max(254));
 
 export const AddMemberSchema = z.object({ email: EmailSchema, role: RoleSchema }).strict();

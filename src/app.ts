@@ -3,8 +3,9 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import { ZodError } from 'zod';
 import type { Family, Person } from './models.ts';
 import {
-  authenticate, claimInvitations, requireRole, requireTreeMember, type AuthUser, type Member, type VerifyToken,
+  authenticate, claimInvitations, clearSessionCookie, requireRole, requireTreeMember, type AuthUser, type Member,
 } from './auth.ts';
+import { authRoutes, cookieOptions, type GoogleConfig } from './google.ts';
 import { deleteAccountData } from './account-repo.ts';
 import { withTx, type Db, type Tx } from './db.ts';
 import { DEFAULT_RATE_LIMITS, rateLimiters, type RateLimits } from './limits.ts';
@@ -24,7 +25,8 @@ import {
 
 export interface AppOptions {
   db: Db;
-  verify: VerifyToken;
+  /** Google sign-in (OAuth client and the site's public address). */
+  google: GoogleConfig;
   /** Browser origins allowed to call the API. Empty: same-origin only (e.g. behind the Angular dev proxy). */
   corsOrigins?: string[];
   /** How many trees one account may start (open sign-up). */
@@ -41,7 +43,7 @@ export interface AppOptions {
 const noChanges = (): ChangeSet => ({ upsertPeople: [], deletePeople: [], upsertFamilies: [], deleteFamilies: [] });
 
 export function createApp({
-  db, verify, corsOrigins = [], maxTreesPerUser = 5, maxMembersPerTree = 200, maxPeoplePerTree = 20_000,
+  db, google, corsOrigins = [], maxTreesPerUser = 5, maxMembersPerTree = 200, maxPeoplePerTree = 20_000,
   rateLimits = {}, trustProxy,
 }: AppOptions) {
   const app = express();
@@ -51,15 +53,23 @@ export function createApp({
     res.set({ 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'Cache-Control': 'no-store' });
     next();
   });
-  if (corsOrigins.length) app.use('/api', cors({ origin: corsOrigins, maxAge: 600 }));
+  if (corsOrigins.length) app.use('/api', cors({ origin: corsOrigins, credentials: true, maxAge: 600 }));
+  // Sign-in is a cookie, so refuse writes sent by other websites' pages (the cookie is SameSite=Lax as well).
+  const trustedOrigins = new Set([new URL(google.publicUrl).origin, ...corsOrigins]);
+  app.use('/api', (req, res, next) => {
+    const origin = req.headers.origin;
+    if (['GET', 'HEAD', 'OPTIONS'].includes(req.method) || !origin || trustedOrigins.has(origin)) return next();
+    res.status(403).json({ error: 'This request came from another website.' });
+  });
   const limits = rateLimiters({ ...DEFAULT_RATE_LIMITS, ...rateLimits });
   app.use('/api', limits.perIp);
   app.use(express.json({ limit: '10mb' }));
 
   app.get('/api/health', (_req, res) => { res.json({ ok: true }); });
+  app.use('/api/auth', authRoutes(db, google));
 
   const api = express.Router();
-  api.use(authenticate(verify));
+  api.use(authenticate(db, cookieOptions(google.publicUrl)));
   api.use(limits.writes);
   const user = (res: Response) => res.locals.user as AuthUser;
 
@@ -79,7 +89,9 @@ export function createApp({
     const { confirm } = DeleteAccountQuery.parse(req.query);
     const u = user(res);
     if (confirm !== u.email) throw new HttpError(400, 'To delete your account, type your email address exactly.');
-    res.json(await withTx(db, tx => deleteAccountData(tx, u)));
+    const result = await withTx(db, tx => deleteAccountData(tx, u));
+    clearSessionCookie(res, cookieOptions(google.publicUrl));
+    res.json(result);
   });
 
   /** Open sign-up: anyone signed in may start a tree (up to the per-account limit) and becomes its owner. */

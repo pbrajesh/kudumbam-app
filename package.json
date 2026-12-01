@@ -2,7 +2,7 @@
   "name": "kudumbam-api",
   "version": "1.0.0",
   "private": true,
-  "description": "API server for the shared Kudumbam family tree (Express + PostgreSQL, Supabase sign-in)",
+  "description": "API server for the shared Kudumbam family tree (Express + PostgreSQL, Google sign-in)",
   "type": "module",
   "engines": {
     "node": ">=22.18"

@@ -1,5 +1,4 @@
 import { createApp } from './app.ts';
-import { supabaseVerifier } from './auth.ts';
 import { createPool, migrate } from './db.ts';
 
 function required(name: string): string {
@@ -23,7 +22,11 @@ await migrate(db);
 
 const app = createApp({
   db,
-  verify: supabaseVerifier(required('SUPABASE_URL')),
+  google: {
+    clientId: required('GOOGLE_CLIENT_ID'),
+    clientSecret: required('GOOGLE_CLIENT_SECRET'),
+    publicUrl: required('PUBLIC_URL'),
+  },
   corsOrigins: (process.env.CORS_ORIGINS ?? '').split(',').map(s => s.trim()).filter(Boolean),
   maxTreesPerUser: Number(process.env.MAX_TREES_PER_USER) || 5,
   maxMembersPerTree: Number(process.env.MAX_MEMBERS_PER_TREE) || 200,
